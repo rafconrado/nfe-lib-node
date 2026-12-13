@@ -2,6 +2,8 @@
 
 Biblioteca Node.js em TypeScript para emissão e gestão de **Nota Fiscal Eletrônica (NF-e Modelo 55 — Layout 4.00)** com comunicação direta com a SEFAZ (mTLS/SOAP 1.2), assinatura XMLDSig e geração nativa de DANFE em PDF.
 
+Já segue o novo layout da **Reforma Tributária (NT 2026.010)**: grupos de **IBS, CBS e IS** na emissão, na ordem exigida pelo schema, e DANFE com o bloco de totais e os tributos por item. Notas no padrão anterior continuam suportadas.
+
 Pague apenas os seus impostos, não pela emissão! 😉
 
 ## 📦 Instalação
