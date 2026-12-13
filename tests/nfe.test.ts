@@ -280,4 +280,57 @@ describe('NFe (Operações SOAP, Eventos, Manifestação e Distribuição DF-e)'
     assert.match(pdfStr, /\/Subtype \/Image/);
     assert.match(pdfStr, /\/Im1 Do/);
   });
+
+  it('deve emitir os grupos da Reforma Tributária (IS, IBSCBS, ISTot, IBSCBSTot, vNFTot) na ordem do schema', async () => {
+    const nfe = new NFe({ uf: 'DF', ambiente: 'homologacao', certificado });
+    (nfe as unknown as { enviarSoap: (u: string, x: string) => Promise<unknown> }).enviarSoap =
+      async () => ({ sucesso: true, status: 100, motivo: 'Autorizado o uso da NF-e', xml: '<retEnviNFe/>' });
+
+    const emissao = await nfe.emitir({
+      infNFe: {
+        ide: {
+          natOp: 'VENDA', serie: '1', nNF: '26', dhEmi: '2026-12-10T08:00:00-03:00', tpNF: '1', idDest: '1',
+          cMunFG: '5300108', cMunFGIBS: '5300108', tpImp: '1', tpEmis: '1', finNFe: '1', indFinal: '1',
+          indPres: '1', procEmi: '0', verProc: '1.0.0',
+        },
+        emit: {
+          CNPJ: '11222333000181', xNome: 'EMITENTE LTDA', IE: '123456', CRT: '3',
+          enderEmit: { xLgr: 'Rua A', nro: '1', xBairro: 'Centro', cMun: '5300108', xMun: 'Brasilia', UF: 'DF', CEP: '70000000' },
+        },
+        det: [
+          {
+            // Informados fora de ordem de propósito
+            vItem: '107.00',
+            imposto: {
+              IBSCBS: {
+                CST: '000', cClassTrib: '000001',
+                gIBSCBS: { vBC: '100.00', vIBS: '0.10', gCBS: { pCBS: '0.9000', vCBS: '0.90' } },
+              },
+              IS: { CSTIS: '000', cClassTribIS: '000001', vBCIS: '100.00', pIS: '6.0000', vIS: '6.00' },
+              ICMS: { ICMS00: { orig: '0', CST: '00', modBC: '3', vBC: '100.00', pICMS: '18.00', vICMS: '18.00' } },
+            },
+            '@nItem': 1,
+            prod: {
+              cProd: '1', cEAN: 'SEM GTIN', xProd: 'PRODUTO', NCM: '94039000', CFOP: '5102', uCom: 'UN',
+              qCom: '1.0000', vUnCom: '100.00', vProd: '100.00', cEANTrib: 'SEM GTIN', uTrib: 'UN',
+              qTrib: '1.0000', vUnTrib: '100.00', indTot: '1',
+            },
+          },
+        ],
+        total: {
+          vNFTot: '107.00',
+          IBSCBSTot: { vBCIBSCBS: '100.00', gCBS: { vDif: '0.00', vDevTrib: '0.00', vCBS: '0.90', vCredPres: '0.00', vCredPresCondSus: '0.00' } },
+          ISTot: { vIS: '6.00' },
+          ICMSTot: { vBC: '100.00', vICMS: '18.00', vProd: '100.00', vNF: '100.00' },
+        },
+        transp: { modFrete: '9' },
+        pag: { detPag: [{ tPag: '01', vPag: '107.00' }] },
+      },
+    } as unknown as Parameters<NFe['emitir']>[0]);
+
+    const xml = emissao.xmlAssinado ?? '';
+    assert.match(xml, /<det nItem="1"><prod>.*<\/prod><imposto><ICMS>.*<\/ICMS><IS>.*<\/IS><IBSCBS>.*<\/IBSCBS><\/imposto><vItem>107\.00<\/vItem><\/det>/);
+    assert.match(xml, /<total><ICMSTot>.*<\/ICMSTot><ISTot>.*<\/ISTot><IBSCBSTot>.*<\/IBSCBSTot><vNFTot>107\.00<\/vNFTot><\/total>/);
+    assert.match(xml, /<cMunFG>5300108<\/cMunFG><cMunFGIBS>5300108<\/cMunFGIBS>/);
+  });
 });

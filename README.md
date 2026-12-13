@@ -57,7 +57,7 @@ if (emissao.xmlAssinado) {
 | `nfe.inutilizar({ cnpj, serie, numeroInicial, numeroFinal, justificativa })` | Inutiliza faixa de numeração (`NFeInutilizacao4`) e retorna `<ProcInutNFe>` |
 | `nfe.manifestar({ chave, tipo, justificativa? })` | Manifestação do Destinatário no Ambiente Nacional (`ciencia`, `confirmacao`, `desconhecimento`, `nao_realizada`) |
 | `nfe.distribuicaoDFe({ ultimoNSU \| nsu \| chave })` | Consulta `NFeDistribuicaoDFe` e descompacta `<docZip>` automaticamente |
-| `Danfe.fromXml(xml, xmlRetorno?, { logo? })` | Gera PDF A4 do DANFE (monocromático padrão NFePHP, paginação automática e logo opcional) |
+| `Danfe.fromXml(xml, xmlRetorno?, { logo?, layout? })` | Gera PDF A4 do DANFE (monocromático padrão NFePHP, paginação automática e logo opcional). Usa o layout da NT 2026.010 (IBS/CBS/IS) automaticamente quando o XML traz `IBSCBSTot`/`ISTot`; `layout: 'rtc' \| 'legado'` força um dos dois |
 | `certificado.getDados()` | Extrai titular, CNPJ/CPF, validade e dias restantes do Certificado A1 (`.pfx`) |
 | `gerarChaveAcesso` / `validarChaveAcesso` | Gera, valida e extrai campos da chave de 44 dígitos (Módulo 11) |
 

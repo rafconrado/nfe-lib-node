@@ -196,21 +196,17 @@ export class NFe {
     const idLote = Math.floor(Math.random() * 1000000).toString();
     const { dadosNormalizados, chave } = this.normalizarDadosNFe(dadosNFe);
 
-    // 1. Gera o XML da nota a partir do objeto normalizado
     const xmlNFeStr = create({
       NFe: { '@xmlns': 'http://www.portalfiscal.inf.br/nfe', ...dadosNormalizados },
     }).end({ prettyPrint: false });
 
-    // 2. Assina o XML
     const xmlAssinado = xmlCruFormatado(
       this.assinador.assinarXmlNFe(xmlCruFormatado(xmlNFeStr))
     );
 
-    // 3. Monta o Lote (SOAP)
     // A SEFAZ rejeita espaços em branco, quebras de linha ou comentários dentro da tag enviNFe (Erro 588)
     const xmlBody = `<?xml version="1.0" encoding="UTF-8"?><soap12:Envelope xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xmlns:xsd="http://www.w3.org/2001/XMLSchema" xmlns:soap12="http://www.w3.org/2003/05/soap-envelope"><soap12:Body><nfeDadosMsg xmlns="http://www.portalfiscal.inf.br/nfe/wsdl/NFeAutorizacao4"><enviNFe versao="4.00" xmlns="http://www.portalfiscal.inf.br/nfe"><idLote>${idLote}</idLote><indSinc>1</indSinc>${xmlAssinado}</enviNFe></nfeDadosMsg></soap12:Body></soap12:Envelope>`;
 
-    // 4. Envia
     const retorno = await this.enviarSoap(this.getUrl('autorizacao'), xmlBody);
     const docRetorno = new DOMParser().parseFromString(retorno.xml, 'text/xml');
     const protNFeNode = docRetorno.getElementsByTagName('protNFe')[0];
@@ -279,25 +275,19 @@ export class NFe {
       tpAmb,
     };
 
-    const ideOrdenado: Record<string, unknown> = {};
-    for (const campo of ORDEM_CAMPOS_IDE) {
-      if (ideComDefaults[campo] !== undefined) {
-        ideOrdenado[campo] = ideComDefaults[campo];
-      }
-    }
-    for (const [k, v] of Object.entries(ideComDefaults)) {
-      if (!(k in ideOrdenado) && v !== undefined) {
-        ideOrdenado[k] = v;
-      }
-    }
-
+    // O schema exige a sequência exata dos elementos (erro 225), inclusive nos grupos da Reforma Tributária
     const dadosNormalizados: DadosNFe = {
       infNFe: {
         '@Id': `NFe${chaveFinal}`,
         '@versao': versaoInformada ?? '4.00',
-        ide: ideOrdenado as unknown as DadosNFe['infNFe']['ide'],
+        ide: ordenarCampos(ideComDefaults, ORDEM_CAMPOS_IDE) as unknown as DadosNFe['infNFe']['ide'],
         emit,
         ...restoInfNFe,
+        det: restoInfNFe.det.map((item) => ({
+          ...ordenarCampos(item, ORDEM_CAMPOS_DET),
+          imposto: ordenarCampos(item.imposto, ORDEM_CAMPOS_IMPOSTO),
+        })),
+        total: ordenarCampos(restoInfNFe.total, ORDEM_CAMPOS_TOTAL),
       },
     };
 
@@ -795,6 +785,56 @@ const ORDEM_CAMPOS_IDE: readonly string[] = [
   'gCompraGov',
   'gPagAntecipado',
 ];
+
+const ORDEM_CAMPOS_DET: readonly string[] = [
+  'prod',
+  'imposto',
+  'impostoDevol',
+  'infAdProd',
+  'obsItem',
+  'vItem',
+  'DFeReferenciado',
+];
+
+const ORDEM_CAMPOS_IMPOSTO: readonly string[] = [
+  'vTotTrib',
+  'ICMS',
+  'IPI',
+  'II',
+  'ISSQN',
+  'PIS',
+  'PISST',
+  'COFINS',
+  'COFINSST',
+  'ICMSUFDest',
+  'IS',
+  'IBSCBS',
+];
+
+const ORDEM_CAMPOS_TOTAL: readonly string[] = [
+  'ICMSTot',
+  'ISSQNtot',
+  'retTrib',
+  'ISTot',
+  'IBSCBSTot',
+  'vNFTot',
+];
+
+/**
+ * Reordena as chaves de um grupo conforme a sequência do schema, removendo valores `undefined`.
+ * Atributos (`@...`) vêm primeiro e chaves fora da lista são mantidas ao final, na ordem original.
+ */
+function ordenarCampos<T extends object>(grupo: T, ordem: readonly string[]): T {
+  const posicao = (chave: string) => {
+    if (chave.startsWith('@')) return -1;
+    const idx = ordem.indexOf(chave);
+    return idx === -1 ? ordem.length : idx;
+  };
+  const entradas = Object.entries(grupo)
+    .filter(([, valor]) => valor !== undefined)
+    .sort(([a], [b]) => posicao(a) - posicao(b));
+  return Object.fromEntries(entradas) as T;
+}
 
 function xmlCruFormatado(xml: string) {
   // Evita declarações duplicadas do xmlbuilder2 se houver
