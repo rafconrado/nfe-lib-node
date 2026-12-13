@@ -1,5 +1,5 @@
 import { inflateSync, deflateSync } from 'node:zlib';
-import { DOMParser } from '@xmldom/xmldom';
+import { DOMParser, type Element } from '@xmldom/xmldom';
 
 export interface OpcoesDanfe {
   /**
@@ -7,6 +7,13 @@ export interface OpcoesDanfe {
    * Quando informada, é renderizada no quadro "IDENTIFICAÇÃO DO EMITENTE" seguindo o padrão NFePHP (`sped-da`).
    */
   logo?: Buffer | string | undefined;
+  /**
+   * Layout do DANFE:
+   * - `'auto'` (padrão): usa o layout da NT 2026.010 (IBS/CBS/IS) quando o XML traz os grupos `IBSCBSTot` ou `ISTot`;
+   * - `'rtc'`: força o layout da NT 2026.010 (ex.: Simples Nacional sem destaque de IBS/CBS);
+   * - `'legado'`: força o layout anterior à Reforma Tributária.
+   */
+  layout?: 'auto' | 'rtc' | 'legado' | undefined;
 }
 
 interface ImagemPdfEmbed {
@@ -47,6 +54,22 @@ interface ItemDanfe {
   vIPI: string;
   pICMS: string;
   pIPI: string;
+  rtc: TributosRtcItem;
+}
+
+interface ParTributo {
+  rotulo: string;
+  valor: string;
+}
+
+type LinhaPares = readonly [ParTributo, ParTributo];
+
+/** Tributos do item exibidos no layout da NT 2026.010. */
+interface TributosRtcItem {
+  cClassTrib: string;
+  bases: readonly LinhaPares[];
+  aliquotas: readonly LinhaPares[];
+  valores: readonly LinhaPares[];
 }
 
 interface ColunaTabela {
@@ -72,6 +95,34 @@ const COLUNAS_ITENS: readonly ColunaTabela[] = [
   { x: 523, w: 26, label: 'ALÍQ. ICMS', align: 'right' },
   { x: 549, w: 26, label: 'ALÍQ. IPI', align: 'right' },
 ];
+
+const COLUNAS_ITENS_RTC = {
+  descricao: { x: 20, w: 140, label: 'DESCRIÇÃO DO PRODUTO / SERVIÇO', align: 'left' },
+  cstCfop: { x: 160, w: 30, label: 'CST / CFOP', align: 'center' },
+  qtdUn: { x: 190, w: 38, label: 'QTD / UN', align: 'right' },
+  vUnit: { x: 228, w: 40, label: 'VLR UNIT', align: 'right' },
+  vTotal: { x: 268, w: 42, label: 'VLR TOTAL', align: 'right' },
+  bases: { x: 310, w: 84, label: 'BASES DE CÁLCULO', align: 'center' },
+  aliquotas: { x: 394, w: 80, label: 'ALÍQUOTAS', align: 'center' },
+  valores: { x: 474, w: 101, label: 'VALOR DOS TRIBUTOS', align: 'center' },
+} as const satisfies Record<string, ColunaTabela>;
+
+interface LayoutTabelaItens {
+  colunas: readonly ColunaTabela[];
+  alturaLinha: number;
+}
+
+const TABELA_LEGADA: LayoutTabelaItens = { colunas: COLUNAS_ITENS, alturaLinha: 13 };
+const TABELA_RTC: LayoutTabelaItens = { colunas: Object.values(COLUNAS_ITENS_RTC), alturaLinha: 24 };
+
+/** Geometria vertical (pontos PDF) da área de itens. */
+const ALTURA_CABECALHO_TABELA = 13;
+const TOPO_TABELA_DEMAIS_PAGINAS = 631;
+const BASE_TABELA_PRIMEIRA_PAGINA = 108;
+const BASE_TABELA_DEMAIS_PAGINAS = 42;
+
+const ALTURA_CAIXA = 22;
+const ESPACO_TITULO_SECAO = 12;
 
 export class Danfe {
   public static fromXml(
@@ -100,7 +151,10 @@ export class Danfe {
     const enderEmit = emit?.getElementsByTagName('enderEmit')[0];
     const dest = doc.getElementsByTagName('dest')[0];
     const enderDest = dest?.getElementsByTagName('enderDest')[0];
-    const icmsTot = doc.getElementsByTagName('ICMSTot')[0];
+    const total = doc.getElementsByTagName('total')[0];
+    const icmsTot = total?.getElementsByTagName('ICMSTot')[0];
+    const ibsCbsTot = total?.getElementsByTagName('IBSCBSTot')[0];
+    const isTot = total?.getElementsByTagName('ISTot')[0];
     const transp = doc.getElementsByTagName('transp')[0];
     const transporta = transp?.getElementsByTagName('transporta')[0];
     const veicTransp = transp?.getElementsByTagName('veicTransp')[0];
@@ -131,6 +185,7 @@ export class Danfe {
     const emitCnpj = this.formatDoc(this.getTag(emit, 'CNPJ', this.getTag(emit, 'CPF', '')));
     const emitIe = this.getTag(emit, 'IE', '');
     const emitIeSt = this.getTag(emit, 'IEST', '');
+    const emitCrt = this.getDescricaoCrt(this.getTag(emit, 'CRT', ''));
     const emitEnd = `${this.getTag(enderEmit, 'xLgr', '')}, ${this.getTag(enderEmit, 'nro', '')} - ${this.getTag(enderEmit, 'xBairro', '')}`;
     const emitMunUfCep = `${this.getTag(enderEmit, 'xMun', '')}/${this.getTag(enderEmit, 'UF', '')} - CEP ${this.formatCep(this.getTag(enderEmit, 'CEP', ''))}${this.getTag(enderEmit, 'fone', '') ? ' - Fone: ' + this.getTag(enderEmit, 'fone', '') : ''}`;
 
@@ -179,20 +234,29 @@ export class Danfe {
         vIPI: this.formatDecimal(this.getTag(ipi, 'vIPI', '0.00')),
         pICMS: this.formatDecimal(this.getTag(icms, 'pICMS', '0.00')),
         pIPI: this.formatDecimal(this.getTag(ipi, 'pIPI', '0.00')),
+        rtc: this.lerTributosRtcItem(det),
       });
     }
 
-    const itensPagina1 = 20;
-    const itensPorPaginaExtra = 40;
-    const paginasItens: ItemDanfe[][] = [];
+    const usarLayoutRtc =
+      opcoesResolvidas?.layout === 'rtc' ||
+      ((opcoesResolvidas?.layout ?? 'auto') === 'auto' && (ibsCbsTot !== undefined || isTot !== undefined));
+    const tabela = usarLayoutRtc ? TABELA_RTC : TABELA_LEGADA;
 
-    if (itens.length <= itensPagina1) {
-      paginasItens.push(itens);
-    } else {
-      paginasItens.push(itens.slice(0, itensPagina1));
-      for (let idx = itensPagina1; idx < itens.length; idx += itensPorPaginaExtra) {
-        paginasItens.push(itens.slice(idx, idx + itensPorPaginaExtra));
-      }
+    // O quadro "TOTAL DO IBS / CBS / IS" empurra o transportador e a tabela de itens para baixo na 1ª página
+    const possuiMonofasia = ibsCbsTot?.getElementsByTagName('gMono')[0] !== undefined;
+    const alturaQuadroRtc = usarLayoutRtc ? ESPACO_TITULO_SECAO + ALTURA_CAIXA * (possuiMonofasia ? 2 : 1) : 0;
+    const yTituloTransporte = 466 - alturaQuadroRtc;
+    const topoTabelaPrimeiraPagina = yTituloTransporte - 59;
+
+    const capacidadeDaPagina = (topo: number, base: number) =>
+      Math.max(1, Math.floor((topo - ALTURA_CABECALHO_TABELA - base) / tabela.alturaLinha));
+    const itensPagina1 = capacidadeDaPagina(topoTabelaPrimeiraPagina, BASE_TABELA_PRIMEIRA_PAGINA);
+    const itensPorPaginaExtra = capacidadeDaPagina(TOPO_TABELA_DEMAIS_PAGINAS, BASE_TABELA_DEMAIS_PAGINAS);
+
+    const paginasItens: ItemDanfe[][] = [itens.slice(0, itensPagina1)];
+    for (let idx = itensPagina1; idx < itens.length; idx += itensPorPaginaExtra) {
+      paginasItens.push(itens.slice(idx, idx + itensPorPaginaExtra));
     }
 
     const totalPaginas = paginasItens.length;
@@ -222,11 +286,10 @@ export class Danfe {
       const cmds: string[] = [];
       const itensDaPagina = paginasItens[numPag - 1] ?? [];
 
-      // Estilo NFePHP (sped-da): 100% monocromático (preto/branco), traço fino 0.4pt e cantos suavizados
       cmds.push('1 j 1 J 0.4 w 0 G 0 g');
 
       // =========================================================================
-      // 1. CANHOTO DESTACÁVEL (Apenas na 1ª página)
+      // 1. CANHOTO (apenas na 1ª página)
       // =========================================================================
       if (numPag === 1) {
         this.drawFieldBox(cmds, 20, 801, 450, 19, `RECEBEMOS DE ${emitNome.slice(0, 62)} OS PRODUTOS E/OU SERVIÇOS CONSTANTES DA NOTA FISCAL ELETRÔNICA INDICADA ABAIXO`);
@@ -237,12 +300,11 @@ export class Danfe {
         this.drawTextCentered(cmds, 470, 105, 796, `Nº. ${numeroFormatado}`, 7.5, true);
         this.drawTextCentered(cmds, 470, 105, 786, `Série ${serie.padStart(3, '0')}`, 6.8, true);
 
-        // Linha pontilhada de destaque do canhoto
         cmds.push('[2 2] 0 d 0.35 w 20 776 m 575 776 l S [] 0 d 0.4 w');
       }
 
       // =========================================================================
-      // 2. CABEÇALHO PRINCIPAL (Emitente + DANFE + Código de Barras / Chave)
+      // 2. CABEÇALHO (emitente, DANFE, código de barras e chave)
       // =========================================================================
       this.drawFieldBox(cmds, 20, 688, 220, 82, 'IDENTIFICAÇÃO DO EMITENTE');
       if (logoEmbed) {
@@ -289,7 +351,6 @@ export class Danfe {
         this.drawTextCentered(cmds, 20, 220, 693, 'EMITIDA EM AMBIENTE DE HOMOLOGAÇÃO - SEM VALOR FISCAL', 5.8, true);
       }
 
-      // Quadro Central DANFE (estilo sped-da)
       this.drawFieldBox(cmds, 240, 688, 95, 82, '');
       this.drawTextCentered(cmds, 240, 95, 755, 'DANFE', 12, true);
       this.drawTextCentered(cmds, 240, 95, 745, 'Documento Auxiliar da', 6, false);
@@ -303,7 +364,6 @@ export class Danfe {
       this.drawTextCentered(cmds, 240, 95, 702, `Nº. ${numeroFormatado}`, 7.5, true);
       this.drawTextCentered(cmds, 240, 95, 692, `Série ${serie.padStart(3, '0')}   Folha ${numPag}/${totalPaginas}`, 6.5, true);
 
-      // Código de Barras e Chave de Acesso
       this.drawFieldBox(cmds, 335, 688, 240, 82, '');
       this.drawCode128C(cmds, chave, 348, 738, 214, 25);
       this.drawHLine(cmds, 335, 575, 732);
@@ -313,17 +373,22 @@ export class Danfe {
       this.drawTextCentered(cmds, 335, 240, 699, 'Consulta de autenticidade no portal nacional da NF-e', 6, false);
       this.drawTextCentered(cmds, 335, 240, 691, 'www.nfe.fazenda.gov.br/portal ou no site da Sefaz Autorizadora', 5.5, false);
 
-      // Natureza da Operação e Protocolo
       this.drawFieldBox(cmds, 20, 666, 315, 22, 'NATUREZA DA OPERAÇÃO', natOp.slice(0, 56), 7.5, false);
       this.drawFieldBox(cmds, 335, 666, 240, 22, 'PROTOCOLO DE AUTORIZAÇÃO DE USO', protocoloTexto, 6.5, true, 'center');
 
-      // IE / IE ST / CNPJ
-      this.drawFieldBox(cmds, 20, 644, 185, 22, 'INSCRIÇÃO ESTADUAL', emitIe, 7.5, false);
-      this.drawFieldBox(cmds, 205, 644, 185, 22, 'INSCRIÇÃO ESTADUAL DO SUBST. TRIBUT.', emitIeSt, 7.5, false);
-      this.drawFieldBox(cmds, 390, 644, 185, 22, 'CNPJ / CPF', emitCnpj, 7.5, false);
+      if (usarLayoutRtc) {
+        this.drawFieldBox(cmds, 20, 644, 130, 22, 'INSCRIÇÃO ESTADUAL', emitIe, 7.5, false);
+        this.drawFieldBox(cmds, 150, 644, 130, 22, 'INSCRIÇÃO ESTADUAL DO SUBST. TRIBUT.', emitIeSt, 7.5, false);
+        this.drawFieldBox(cmds, 280, 644, 165, 22, 'CÓDIGO DO REGIME TRIBUTÁRIO', emitCrt, 7, false);
+        this.drawFieldBox(cmds, 445, 644, 130, 22, 'CNPJ / CPF', emitCnpj, 7.5, false);
+      } else {
+        this.drawFieldBox(cmds, 20, 644, 185, 22, 'INSCRIÇÃO ESTADUAL', emitIe, 7.5, false);
+        this.drawFieldBox(cmds, 205, 644, 185, 22, 'INSCRIÇÃO ESTADUAL DO SUBST. TRIBUT.', emitIeSt, 7.5, false);
+        this.drawFieldBox(cmds, 390, 644, 185, 22, 'CNPJ / CPF', emitCnpj, 7.5, false);
+      }
 
-      let headerY = 385;
-      let tableBottomY = 108;
+      let headerY: number;
+      let tableBottomY: number;
 
       if (numPag === 1) {
         // =========================================================================
@@ -384,46 +449,57 @@ export class Danfe {
         this.drawFieldBox(cmds, 294, 476, 65, 22, 'VALOR TOTAL IPI', this.formatDecimal(this.getTag(icmsTot, 'vIPI', '0.00')), 7.2, false, 'right');
         this.drawFieldBox(cmds, 359, 476, 65, 22, 'V. APROX. TRIBUTOS', this.formatDecimal(this.getTag(icmsTot, 'vTotTrib', '0.00')), 7.2, false, 'right');
         this.drawFieldBox(cmds, 424, 476, 65, 22, 'VALOR DA COFINS', this.formatDecimal(this.getTag(icmsTot, 'vCOFINS', '0.00')), 7.2, false, 'right');
-        this.drawFieldBox(cmds, 489, 476, 86, 22, 'V. TOTAL DA NOTA', this.formatDecimal(this.getTag(icmsTot, 'vNF', '0.00')), 8.2, true, 'right');
+        // Com IBS/CBS/IS "por fora", o total da nota passa a ser o vNFTot (NT 2025.002 / NT 2026.010)
+        const vTotalNota = this.getTag(total, 'vNFTot', this.getTag(icmsTot, 'vNF', '0.00'));
+        this.drawFieldBox(cmds, 489, 476, 86, 22, 'V. TOTAL DA NOTA', this.formatDecimal(vTotalNota), 8.2, true, 'right');
+
+        // =========================================================================
+        // 5.1 TOTAL DO IBS / CBS / IS
+        // =========================================================================
+        if (usarLayoutRtc) {
+          this.drawTotaisIbsCbsIs(cmds, 466, ibsCbsTot, isTot);
+        }
 
         // =========================================================================
         // 6. TRANSPORTADOR / VOLUMES TRANSPORTADOS
         // =========================================================================
-        this.drawSectionTitle(cmds, 20, 466, 'TRANSPORTADOR / VOLUMES TRANSPORTADOS');
+        const yTransp = yTituloTransporte;
+        this.drawSectionTitle(cmds, 20, yTransp, 'TRANSPORTADOR / VOLUMES TRANSPORTADOS');
         const modFrete = this.getTag(transp, 'modFrete', '9');
         const rntc = this.getTag(veicTransp, 'RNTC', '');
         const placa = this.getTag(veicTransp, 'placa', '');
         const ufVeic = this.getTag(veicTransp, 'UF', this.getTag(transporta, 'UF', ''));
         const docTransp = this.formatDoc(this.getTag(transporta, 'CNPJ', this.getTag(transporta, 'CPF', '')));
-        this.drawFieldBox(cmds, 20, 442, 210, 22, 'NOME / RAZÃO SOCIAL', this.getTag(transporta, 'xNome', ''), 7.2, false);
-        this.drawFieldBox(cmds, 230, 442, 95, 22, 'FRETE POR CONTA', this.getDescricaoFrete(modFrete), 6.8, false);
-        this.drawFieldBox(cmds, 325, 442, 65, 22, 'CÓDIGO ANTT', rntc, 7.2, false, 'center');
-        this.drawFieldBox(cmds, 390, 442, 65, 22, 'PLACA DO VEÍCULO', placa, 7.2, false, 'center');
-        this.drawFieldBox(cmds, 455, 442, 25, 22, 'UF', ufVeic, 7.2, false, 'center');
-        this.drawFieldBox(cmds, 480, 442, 95, 22, 'CNPJ / CPF', docTransp, 7.2, false);
+        const yLinha1 = yTransp - 24;
+        const yLinha2 = yTransp - 46;
+        this.drawFieldBox(cmds, 20, yLinha1, 210, 22, 'NOME / RAZÃO SOCIAL', this.getTag(transporta, 'xNome', ''), 7.2, false);
+        this.drawFieldBox(cmds, 230, yLinha1, 95, 22, 'FRETE POR CONTA', this.getDescricaoFrete(modFrete), 6.8, false);
+        this.drawFieldBox(cmds, 325, yLinha1, 65, 22, 'CÓDIGO ANTT', rntc, 7.2, false, 'center');
+        this.drawFieldBox(cmds, 390, yLinha1, 65, 22, 'PLACA DO VEÍCULO', placa, 7.2, false, 'center');
+        this.drawFieldBox(cmds, 455, yLinha1, 25, 22, 'UF', ufVeic, 7.2, false, 'center');
+        this.drawFieldBox(cmds, 480, yLinha1, 95, 22, 'CNPJ / CPF', docTransp, 7.2, false);
 
-        this.drawFieldBox(cmds, 20, 420, 85, 22, 'QUANTIDADE', this.getTag(vol, 'qVol', ''), 7.2, false, 'right');
-        this.drawFieldBox(cmds, 105, 420, 110, 22, 'ESPÉCIE', this.getTag(vol, 'esp', ''), 7.2, false);
-        this.drawFieldBox(cmds, 215, 420, 100, 22, 'MARCA', this.getTag(vol, 'marca', ''), 7.2, false);
-        this.drawFieldBox(cmds, 315, 420, 90, 22, 'NUMERAÇÃO', this.getTag(vol, 'nVol', ''), 7.2, false);
-        this.drawFieldBox(cmds, 405, 420, 85, 22, 'PESO BRUTO', this.getTag(vol, 'pesoB', ''), 7.2, false, 'right');
-        this.drawFieldBox(cmds, 490, 420, 85, 22, 'PESO LÍQUIDO', this.getTag(vol, 'pesoL', ''), 7.2, false, 'right');
+        this.drawFieldBox(cmds, 20, yLinha2, 85, 22, 'QUANTIDADE', this.getTag(vol, 'qVol', ''), 7.2, false, 'right');
+        this.drawFieldBox(cmds, 105, yLinha2, 110, 22, 'ESPÉCIE', this.getTag(vol, 'esp', ''), 7.2, false);
+        this.drawFieldBox(cmds, 215, yLinha2, 100, 22, 'MARCA', this.getTag(vol, 'marca', ''), 7.2, false);
+        this.drawFieldBox(cmds, 315, yLinha2, 90, 22, 'NUMERAÇÃO', this.getTag(vol, 'nVol', ''), 7.2, false);
+        this.drawFieldBox(cmds, 405, yLinha2, 85, 22, 'PESO BRUTO', this.getTag(vol, 'pesoB', ''), 7.2, false, 'right');
+        this.drawFieldBox(cmds, 490, yLinha2, 85, 22, 'PESO LÍQUIDO', this.getTag(vol, 'pesoL', ''), 7.2, false, 'right');
 
-        this.drawSectionTitle(cmds, 20, 410, 'DADOS DOS PRODUTOS / SERVIÇOS');
-        headerY = 407;
+        this.drawSectionTitle(cmds, 20, yTransp - 56, 'DADOS DOS PRODUTOS / SERVIÇOS');
+        headerY = topoTabelaPrimeiraPagina;
+        tableBottomY = BASE_TABELA_PRIMEIRA_PAGINA;
       } else {
-        this.drawSectionTitle(cmds, 20, 634, `DADOS DOS PRODUTOS / SERVIÇOS (CONTINUAÇÃO - FOLHA ${numPag}/${totalPaginas})`);
-        headerY = 631;
-        tableBottomY = 42;
+        this.drawSectionTitle(cmds, 20, TOPO_TABELA_DEMAIS_PAGINAS + 3, `DADOS DOS PRODUTOS / SERVIÇOS (CONTINUAÇÃO - FOLHA ${numPag}/${totalPaginas})`);
+        headerY = TOPO_TABELA_DEMAIS_PAGINAS;
+        tableBottomY = BASE_TABELA_DEMAIS_PAGINAS;
       }
 
       // =========================================================================
-      // 7. TABELA DE ITENS E MARCA D'ÁGUA "SEM VALOR FISCAL" ESTILO NFEPHP
+      // 7. TABELA DE ITENS
       // =========================================================================
-      const headerH = 13;
-      const topTableY = headerY - headerH;
+      const topTableY = headerY - ALTURA_CABECALHO_TABELA;
 
-      // Marca d'água em grande evidência no centro da tabela (exatamente como no NFePHP sped-da)
       if (tpAmb === '2' || !nProt) {
         const centerY = (topTableY + tableBottomY) / 2;
         cmds.push('0.68 g');
@@ -437,16 +513,13 @@ export class Danfe {
         cmds.push('0 g');
       }
 
-      // Contorno arredondado da tabela e divisórias de colunas
       this.drawRoundedRect(cmds, 20, tableBottomY, 555, headerY - tableBottomY, 2.5, 'S');
       this.drawHLine(cmds, 20, 575, topTableY);
-      for (let i = 1; i < COLUNAS_ITENS.length; i++) {
-        const col = COLUNAS_ITENS[i]!;
+      for (const col of tabela.colunas.slice(1)) {
         this.drawVLine(cmds, col.x, tableBottomY, headerY);
       }
 
-      // Títulos das colunas da tabela
-      for (const col of COLUNAS_ITENS) {
+      for (const col of tabela.colunas) {
         if (col.align === 'left') {
           this.drawText(cmds, col.x + 2.5, topTableY + 4, col.label, 4.4, true);
         } else {
@@ -454,33 +527,29 @@ export class Danfe {
         }
       }
 
-      // Linhas de itens
-      let rowY = topTableY - 10;
-      for (let idxItem = 0; idxItem < itensDaPagina.length; idxItem++) {
-        const item = itensDaPagina[idxItem];
-        if (!item || rowY < tableBottomY + 6) break;
+      if (usarLayoutRtc) {
+        // Divisória entre os dois pares "rótulo + valor" de cada grupo de tributos
+        cmds.push('0.25 w');
+        for (const col of [COLUNAS_ITENS_RTC.bases, COLUNAS_ITENS_RTC.aliquotas, COLUNAS_ITENS_RTC.valores]) {
+          this.drawVLine(cmds, col.x + col.w / 2, tableBottomY, topTableY);
+        }
+        cmds.push('0.4 w');
+      }
 
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[0]!, rowY, item.cProd.slice(0, 10));
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[1]!, rowY, item.xProd.slice(0, 37));
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[2]!, rowY, item.ncm);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[3]!, rowY, item.origCsosnCst);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[4]!, rowY, item.cfop);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[5]!, rowY, item.uCom.slice(0, 4));
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[6]!, rowY, item.qCom);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[7]!, rowY, item.vUnCom);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[8]!, rowY, item.vProd);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[9]!, rowY, item.vBC);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[10]!, rowY, item.vICMS);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[11]!, rowY, item.vIPI);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[12]!, rowY, item.pICMS);
-        this.drawAlignedItemCell(cmds, COLUNAS_ITENS[13]!, rowY, item.pIPI);
-
-        cmds.push(`[1 2] 0 d 0.25 w 20 ${(rowY - 3.5).toFixed(2)} m 575 ${(rowY - 3.5).toFixed(2)} l S [] 0 d 0.4 w`);
-        rowY -= 13;
+      let rowTop = topTableY;
+      for (const item of itensDaPagina) {
+        if (usarLayoutRtc) {
+          this.drawItemRowRtc(cmds, item, rowTop);
+        } else {
+          this.drawItemRowLegado(cmds, item, rowTop);
+        }
+        const separadorY = (rowTop - tabela.alturaLinha).toFixed(2);
+        cmds.push(`[1 2] 0 d 0.25 w 20 ${separadorY} m 575 ${separadorY} l S [] 0 d 0.4 w`);
+        rowTop -= tabela.alturaLinha;
       }
 
       // =========================================================================
-      // 8. DADOS ADICIONAIS (Apenas na 1ª página)
+      // 8. DADOS ADICIONAIS (apenas na 1ª página)
       // =========================================================================
       if (numPag === 1) {
         this.drawSectionTitle(cmds, 20, 98, 'DADOS ADICIONAIS');
@@ -501,7 +570,7 @@ export class Danfe {
       }
 
       // =========================================================================
-      // 9. RODAPÉ ESTILO NFEPHP (Monocromático e nítido)
+      // 9. RODAPÉ
       // =========================================================================
       this.drawText(cmds, 20, 30, `Impresso em ${agoraStr.slice(0, 10)} às ${agoraStr.slice(11, 19)}`, 6.2, false);
       this.drawTextRight(cmds, 575, 30, 'Powered by nfe-lib-node', 7.2, true);
@@ -510,6 +579,138 @@ export class Danfe {
     }
 
     return this.buildPdfBuffer(streamsPaginas, logoEmbed);
+  }
+
+  private static drawTotaisIbsCbsIs(
+    cmds: string[],
+    yTitulo: number,
+    ibsCbsTot: Element | undefined,
+    isTot: Element | undefined
+  ): void {
+    const valor = (no: Element | undefined, tag: string) => this.formatDecimal(this.getTag(no, tag, '0.00'));
+    const gIBS = this.primeiroNo(ibsCbsTot, 'gIBS');
+    const gMono = this.primeiroNo(ibsCbsTot, 'gMono');
+
+    const linhas: [rotulo: string, valor: string][][] = [
+      [
+        ['VALOR DA CBS', valor(this.primeiroNo(ibsCbsTot, 'gCBS'), 'vCBS')],
+        ['VALOR DO IBS UF', valor(this.primeiroNo(gIBS, 'gIBSUF'), 'vIBSUF')],
+        ['VALOR DO IBS MUNICÍPIO', valor(this.primeiroNo(gIBS, 'gIBSMun'), 'vIBSMun')],
+        ['VALOR DO IMPOSTO SELETIVO', valor(isTot, 'vIS')],
+      ],
+    ];
+    if (gMono) {
+      linhas.push([
+        ['VALOR DO IBS MONOFÁSICO', valor(gMono, 'vIBSMono')],
+        ['VALOR DA CBS MONOFÁSICA', valor(gMono, 'vCBSMono')],
+        ['VALOR DO IBS MONOFÁSICO POR RETENÇÃO', valor(gMono, 'vIBSMonoReten')],
+        ['VALOR DA CBS MONOFÁSICA POR RETENÇÃO', valor(gMono, 'vCBSMonoReten')],
+      ]);
+    }
+
+    this.drawSectionTitle(cmds, 20, yTitulo, 'TOTAL DO IBS / CBS / IS');
+    linhas.forEach((campos, idxLinha) => {
+      const y = yTitulo - ALTURA_CAIXA - 2 - ALTURA_CAIXA * idxLinha;
+      const largura = 555 / campos.length;
+      campos.forEach(([rotulo, valorCampo], idxCampo) => {
+        this.drawFieldBox(cmds, 20 + largura * idxCampo, y, largura, ALTURA_CAIXA, rotulo, valorCampo, 7.2, false, 'right');
+      });
+    });
+  }
+
+  private static drawItemRowLegado(cmds: string[], item: ItemDanfe, rowTop: number): void {
+    const y = rowTop - 10;
+    const valores = [
+      item.cProd.slice(0, 10), item.xProd.slice(0, 37), item.ncm, item.origCsosnCst, item.cfop,
+      item.uCom.slice(0, 4), item.qCom, item.vUnCom, item.vProd, item.vBC, item.vICMS, item.vIPI,
+      item.pICMS, item.pIPI,
+    ];
+    COLUNAS_ITENS.forEach((col, idx) => this.drawAlignedItemCell(cmds, col, y, valores[idx] ?? ''));
+  }
+
+  /** Linha de item do layout da NT 2026.010: três sublinhas por item. */
+  private static drawItemRowRtc(cmds: string[], item: ItemDanfe, rowTop: number): void {
+    const col = COLUNAS_ITENS_RTC;
+    const sublinhas = [rowTop - 7, rowTop - 14, rowTop - 21] as const;
+    const [y1, y2, y3] = sublinhas;
+
+    this.drawAlignedItemCell(cmds, col.descricao, y1, item.xProd.slice(0, 34));
+    this.drawText(cmds, col.descricao.x + 2.5, y2, `CÓD ${item.cProd}   NCM ${item.ncm}`.slice(0, 58), 4.8, false);
+    if (item.rtc.cClassTrib) {
+      this.drawText(cmds, col.descricao.x + 2.5, y3, `cClassTrib ${item.rtc.cClassTrib}`, 4.8, false);
+    }
+    this.drawAlignedItemCell(cmds, col.cstCfop, y1, item.origCsosnCst);
+    this.drawAlignedItemCell(cmds, col.cstCfop, y2, item.cfop);
+    this.drawAlignedItemCell(cmds, col.qtdUn, y1, item.qCom);
+    this.drawAlignedItemCell(cmds, col.qtdUn, y2, item.uCom.slice(0, 6));
+    this.drawAlignedItemCell(cmds, col.vUnit, y1, item.vUnCom);
+    this.drawAlignedItemCell(cmds, col.vTotal, y1, item.vProd);
+
+    const grupos = [
+      [col.bases, item.rtc.bases],
+      [col.aliquotas, item.rtc.aliquotas],
+      [col.valores, item.rtc.valores],
+    ] as const;
+    for (const [coluna, linhas] of grupos) {
+      const meia = coluna.w / 2;
+      linhas.forEach(([esquerda, direita], idx) => {
+        const y = sublinhas[idx];
+        if (y === undefined) return;
+        this.drawParTributo(cmds, coluna.x, meia, y, esquerda);
+        this.drawParTributo(cmds, coluna.x + meia, meia, y, direita);
+      });
+    }
+  }
+
+  private static drawParTributo(cmds: string[], x: number, w: number, y: number, par: ParTributo): void {
+    this.drawText(cmds, x + 2, y, par.rotulo, 3.9, false);
+    if (par.valor) {
+      this.drawTextRight(cmds, x + w - 2, y, par.valor, 5.2, false);
+    }
+  }
+
+  /**
+   * Lê do item os tributos exibidos no layout da NT 2026.010.
+   * A alíquota de IBS/CBS exibida é a efetiva (`gRed/pAliqEfet`) quando houver redução, senão a nominal.
+   */
+  private static lerTributosRtcItem(det: Element): TributosRtcItem {
+    const imposto = this.primeiroNo(det, 'imposto');
+    const icms = this.primeiroNo(imposto, 'ICMS');
+    const ipi = this.primeiroNo(imposto, 'IPI');
+    const is = this.primeiroNo(imposto, 'IS');
+    const ibsCbs = this.primeiroNo(imposto, 'IBSCBS');
+    const gIBSCBS = this.primeiroNo(ibsCbs, 'gIBSCBS');
+    const gIBSUF = this.primeiroNo(gIBSCBS, 'gIBSUF');
+    const gIBSMun = this.primeiroNo(gIBSCBS, 'gIBSMun');
+    const gCBS = this.primeiroNo(gIBSCBS, 'gCBS');
+
+    const valor = (no: Element | undefined, tag: string) => this.formatDecimalOpcional(this.getTag(no, tag, ''));
+    const aliquota = (no: Element | undefined, tag: string) => this.formatPercentual(this.getTag(no, tag, ''));
+    const aliquotaEfetiva = (no: Element | undefined, tag: string) =>
+      this.formatPercentual(this.getTag(no, 'pAliqEfet', this.getTag(no, tag, '')));
+    const par = (rotulo: string, valorPar: string): ParTributo => ({ rotulo, valor: valorPar });
+
+    return {
+      cClassTrib: this.getTag(ibsCbs, 'cClassTrib', ''),
+      bases: [
+        [par('ICMS', valor(icms, 'vBC')), par('IBS/CBS', valor(gIBSCBS, 'vBC'))],
+        [par('IS', valor(is, 'vBCIS')), par('IPI', valor(ipi, 'vBC'))],
+      ],
+      aliquotas: [
+        [par('ICMS', aliquota(icms, 'pICMS')), par('CBS', aliquotaEfetiva(gCBS, 'pCBS'))],
+        [par('IBS UF', aliquotaEfetiva(gIBSUF, 'pIBSUF')), par('IPI', aliquota(ipi, 'pIPI'))],
+        [par('IBS MUN', aliquotaEfetiva(gIBSMun, 'pIBSMun')), par('IS', aliquota(is, 'pIS'))],
+      ],
+      valores: [
+        [par('ICMS', valor(icms, 'vICMS')), par('CBS', valor(gCBS, 'vCBS'))],
+        [par('IBS UF', valor(gIBSUF, 'vIBSUF')), par('IPI', valor(ipi, 'vIPI'))],
+        [par('IBS MUN', valor(gIBSMun, 'vIBSMun')), par('IS', valor(is, 'vIS'))],
+      ],
+    };
+  }
+
+  private static primeiroNo(parent: Element | undefined, tagName: string): Element | undefined {
+    return parent?.getElementsByTagName(tagName)[0];
   }
 
   private static drawSectionTitle(cmds: string[], x: number, y: number, title: string): void {
@@ -667,10 +868,33 @@ export class Danfe {
     return mapa[tPag] ?? `Código ${tPag}`;
   }
 
+  private static getDescricaoCrt(crt: string): string {
+    const mapa: Record<string, string> = {
+      '1': '1 - SIMPLES NACIONAL',
+      '2': '2 - SIMPLES NACIONAL - EXCESSO',
+      '3': '3 - REGIME NORMAL',
+      '4': '4 - SIMPLES NACIONAL - MEI',
+    };
+    return mapa[crt] ?? crt;
+  }
+
   private static formatDecimal(val: string): string {
     const num = Number(val.replace(',', '.'));
     if (Number.isNaN(num)) return val;
     return num.toFixed(2).replace('.', ',');
+  }
+
+  private static formatDecimalOpcional(val: string): string {
+    return val ? this.formatDecimal(val) : '';
+  }
+
+  /** Percentual com 2 a 4 casas decimais (ex.: `0.9000` → `0,90%`, `17.1250` → `17,125%`). */
+  private static formatPercentual(val: string): string {
+    if (!val) return '';
+    const num = Number(val.replace(',', '.'));
+    if (Number.isNaN(num)) return val;
+    const [inteiro, decimais = ''] = num.toFixed(4).split('.');
+    return `${inteiro},${decimais.replace(/0{1,2}$/, '')}%`;
   }
 
   private static formatNumeroNF(nNF: string): string {
